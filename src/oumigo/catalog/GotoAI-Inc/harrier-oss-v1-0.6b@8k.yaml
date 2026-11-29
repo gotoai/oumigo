@@ -13,12 +13,16 @@ engine:
   gpu_memory_target_gib: 3.0
   # Used only when the target above is unset.
   gpu_memory_utilization: 0.85
-  dtype: bfloat16
+  # float16, not the bfloat16 the weights are published in: a Tesla T4 (compute
+  # capability 7.5) has no bfloat16, and one format on every GPU means one set of
+  # vectors. Measured (T4, vLLM 0.28.0): cos >= 0.99996 against bfloat16 on
+  # 12 texts; in float32 over 99 varied texts of up to 8,192 tokens no weight is above
+  # 188 and no value inside the model above 15,860, a quarter of float16's 65,504.
+  dtype: float16
   tensor_parallel_size: 1
   max_concurrent_requests: 8
 # Embedding requests take seconds, so a long wait means the model is overloaded: refuse
-# with 503 model_busy after 30 s, not the router's 300 s, and let the client retry
-# (gotoai-api-gateway docs/design_embedding-api-flow-control.md §5).
+# with 503 model_busy after 30 s, not the router's 300 s, and let the client retry.
 caps:
   max_queue_seconds: 30
 embed:
@@ -34,4 +38,4 @@ requires:
   vllm: '>=0.28'
   # The smallest GPU worth giving it; the target above decides what it takes.
   min_vram_gib: 4
-tested: '16 GB GPU, vLLM 0.28.0: matches sentence-transformers (cos >= 0.99994), 2.8 GiB used'
+tested: '16 GB GPU, vLLM 0.28.0, bfloat16: matches sentence-transformers (cos >= 0.99994), 2.8 GiB used; float16: cos >= 0.99996 against bfloat16 (T4)'

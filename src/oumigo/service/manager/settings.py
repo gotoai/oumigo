@@ -94,6 +94,38 @@ def get_tunnel(config: dict) -> tuple[bool, int]:
     return bool(tb.get("enabled", True)), max(0, int(tb.get("pool_spare", DEFAULT_TUNNEL_POOL_SPARE)))
 
 
+def get_metrics(config: dict) -> tuple[float, list[str]]:
+    """(retention in seconds, metrics to keep) for the manager's metrics store, from the
+    `metrics` block: `retention_hours` and `keep`.
+
+    The store is in the manager's memory, so both bound it: points older than the
+    retention are deleted, and a reported metric that `keep` doesn't name is dropped.
+    A `keep` entry is a metric name, or a prefix ending in `*` (`gpu:*`). Defaults:
+    2 hours, and the metrics the web console and the `metrics` command read.
+    """
+    from oumigo.service.manager.control.store import DEFAULT_KEEP, RETENTION_S
+
+    block = config.get("metrics") or {}
+    hours = block.get("retention_hours")
+    retention_s = float(RETENTION_S)
+    if hours is not None:
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0:
+            raise ValueError(
+                f"metrics.retention_hours must be a positive number of hours, got {hours!r}")
+        retention_s = float(hours) * 3600
+    keep = block.get("keep")
+    if keep is None:
+        return retention_s, list(DEFAULT_KEEP)
+    if not isinstance(keep, list) or not keep:
+        raise ValueError("metrics.keep must be a non-empty list of metric names")
+    for entry in keep:
+        if not isinstance(entry, str) or not entry or "*" in entry[:-1]:
+            raise ValueError(
+                f"metrics.keep entry {entry!r}: give a metric name, or a prefix ending "
+                "in * (for example gpu:*)")
+    return retention_s, list(keep)
+
+
 def get_worker_allowlist(config: dict) -> list[str] | None:
     """Worker source-IP allowlist (addresses / CIDR ranges), or None when switched off."""
     wl = config.get("worker_allowlist") or {}

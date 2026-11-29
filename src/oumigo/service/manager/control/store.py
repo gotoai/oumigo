@@ -1,8 +1,11 @@
 """In-memory sqlite metrics store (v1).
 
-Holds the manager's historical time-series: one long/narrow fact table,
+Holds the manager's recent time-series: one long/narrow fact table,
 ``metric_fact(node_id, metric, timestamp, value)``, capped at the most recent
-``retention_s`` (24 h by default). Ingest is an **upsert** by
+``retention_s`` (2 h by default) and limited to the metrics in ``keep``; a point of
+any other metric is dropped at ingest. Both bounds exist because the table lives in
+the manager's heap: a worker reports about 80 metrics every 5 s, which at 24 h of
+retention was about 360 MB per worker. Ingest is an **upsert** by
 ``(node_id, metric, timestamp)`` so a retried/overlapping worker batch rewrites
 the same grid slots rather than duplicating them (see docs/metrics.md).
 
@@ -26,14 +29,35 @@ from oumigo.protocol.messages import MetricPoint
 
 TS_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC; matches the worker's grid-slot stamp
 
-RETENTION_S = 24 * 60 * 60  # keep at most 24 hours of data points
+RETENTION_S = 2 * 60 * 60  # keep at most 2 hours of data points
+
+# The metrics kept when the manager's config names none: what the web console and the
+# `metrics` command read. A trailing `*` matches the rest of the name.
+DEFAULT_KEEP = (
+    "worker:*",
+    "gpu:*",
+    "vllm:start_timestamp",
+    "vllm:prompt_tokens_total",
+    "vllm:generation_tokens_total",
+)
+
+
+def _split_keep(keep: Iterable[str]) -> tuple[frozenset[str], tuple[str, ...]]:
+    """(exact names, prefixes) of a keep list; `*` alone is the empty prefix (all)."""
+    names = [str(k) for k in keep]
+    return (frozenset(n for n in names if not n.endswith("*")),
+            tuple(n[:-1] for n in names if n.endswith("*")))
 
 
 class MetricStore:
     """A capped, upsert-keyed fact table backed by in-memory sqlite."""
 
-    def __init__(self, retention_s: float = RETENTION_S) -> None:
+    def __init__(
+        self, retention_s: float = RETENTION_S, keep: Iterable[str] | None = None
+    ) -> None:
         self.retention_s = retention_s
+        self.keep = tuple(DEFAULT_KEEP if keep is None else keep)
+        self._keep_names, self._keep_prefixes = _split_keep(self.keep)
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._lock = threading.Lock()
         self._init_schema()
@@ -56,16 +80,23 @@ class MetricStore:
                 "CREATE INDEX IF NOT EXISTS ix_metric_fact_ts ON metric_fact(timestamp)"
             )
 
+    def keeps(self, metric: str) -> bool:
+        """Whether a metric of this name is stored."""
+        return metric in self._keep_names or metric.startswith(self._keep_prefixes)
+
     # --- ingest --------------------------------------------------------------
 
     def ingest(
         self, node_id: str, points: Iterable[MetricPoint], now: datetime | None = None
     ) -> int:
-        """Upsert a batch and prune anything older than the retention window.
+        """Upsert a batch's kept metrics and prune anything older than the retention
+        window.
 
-        Returns the number of rows written. `now` is injectable for testing.
+        Returns the number of rows written (points of other metrics are not counted).
+        `now` is injectable for testing.
         """
-        rows = [(node_id, p.metric, p.timestamp, p.value) for p in points]
+        rows = [(node_id, p.metric, p.timestamp, p.value)
+                for p in points if self.keeps(p.metric)]
         with self._lock, self._conn:
             if rows:
                 self._conn.executemany(

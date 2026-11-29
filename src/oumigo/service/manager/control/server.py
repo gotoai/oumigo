@@ -59,6 +59,7 @@ from oumigo.service.manager.settings import (
     get_dashboard,
     get_data_plane,
     get_fleet_agent_defaults,
+    get_metrics,
     get_trusted_proxies,
     get_tunnel,
     get_vllm_port,
@@ -538,6 +539,9 @@ def run_server(
         log.info("worker_allowlist ON: %s", ", ".join(allowlist) or "(empty: no worker allowed)")
 
     tunnel_enabled, pool_spare = get_tunnel(manager_config)
+    metrics_retention_s, metrics_keep = get_metrics(manager_config)
+    log.info("metrics store: last %g h of %s", metrics_retention_s / 3600,
+             ", ".join(metrics_keep))
     registry = Registry()
     tunnels = TunnelRegistry()  # shared with the router on this one event loop
     control_app = create_app(
@@ -557,6 +561,7 @@ def run_server(
         catalog=catalog,
         vllm_port=get_vllm_port(manager_config),
         fleet_agent_defaults=get_fleet_agent_defaults(manager_config),
+        store=MetricStore(metrics_retention_s, metrics_keep),
     )
     router_app = create_router_app(registry, catalog,
                                    agent_defaults=get_agent_defaults(manager_config),

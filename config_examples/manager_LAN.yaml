@@ -23,6 +23,18 @@ data_plane:
   # client_auth: true    # optional under LAN: require `oumigo manager apikey` keys
 
 # --- Worker liveness / registry retention ---
+# --- Metrics store (in the manager's memory): how long, and which metrics ---
+# A reported metric that `keep` doesn't name is dropped. These are the defaults: what
+# the web console and the `metrics` command read. See docs/metrics.md.
+metrics:
+  retention_hours: 2
+  keep:
+    - "worker:*"                # a trailing * matches the rest of the name
+    - "gpu:*"
+    - vllm:start_timestamp
+    - vllm:prompt_tokens_total
+    - vllm:generation_tokens_total
+
 heartbeat:
   interval_s: 10         # expected worker heartbeat period
   timeout_s: 30          # mark a worker dead after this long without a heartbeat

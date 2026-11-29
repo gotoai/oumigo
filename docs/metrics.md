@@ -40,8 +40,8 @@ gauges and monotonic counters. They keep no history. Two consequences:
 
 So both sides retain samples: the **worker** buffers them in memory between reports
 (drain-on-success, retry-on-failure), and the **manager** keeps the time-series
-store. The data is tiny (see below), so the manager store is a single **in-memory
-sqlite** table, not a heavyweight TSDB.
+store. The manager keeps a short window of a few metrics (see "Bounding the store"),
+so its store is a single **in-memory sqlite** table, not a heavyweight TSDB.
 
 ## Two channels: heartbeat (real-time) vs metrics batch (historical)
 
@@ -419,11 +419,15 @@ backfill is safe.
 - **Rendering:** **pivot long → columnar on read** for uPlot (shared grid-slot x
   axis + one y array per node). Long-format is best for ingest/churn; columnar is
   best for the chart — convert at the boundary.
-- **Retention / churn eviction (24 h):** prune **by time** — each ingest runs
-  `DELETE FROM metric_fact WHERE timestamp < now−24h`, so the table holds at most
-  the last 24 hours. A stopped node's rows age out on their own — churn self-heals;
-  that `DELETE` is the only cleanup path. (Pruning is inline on ingest today —
-  cheap and indexed; a periodic sweep is an easy swap if the coupling is unwanted.)
+- **Retention / churn eviction (2 h by default):** prune **by time** — each ingest
+  runs `DELETE FROM metric_fact WHERE timestamp < now−retention`, so the table holds
+  at most the retention window. A stopped node's rows age out on their own — churn
+  self-heals; that `DELETE` is the only cleanup path. (Pruning is inline on ingest
+  today — cheap and indexed; a periodic sweep is an easy swap if the coupling is
+  unwanted.)
+- **Kept metrics:** the store keeps only the metrics its `keep` list names; a
+  reported point of any other metric is dropped at ingest. Workers still report
+  everything they sample. See "Bounding the store" below.
 - **Raw, derive on read:** store vLLM counters as-is; compute rates (tokens/s) at
   query time from adjacent samples, so we can re-derive over any window.
 
@@ -432,6 +436,35 @@ consistent with the registry, which is likewise rebuilt from scratch. If history
 must survive a restart, switch the same schema to an **on-disk** sqlite file (WAL
 mode) — no model change. **Downsampling: skip** until retention reaches
 weeks/months.
+
+### Bounding the store
+
+The table lives in the manager's memory, so its size is the manager's memory. A
+worker reports about 80 metrics every 5 s; with every metric kept for 24 hours that
+is about 1.4 million rows and 360 MB **per worker**. Two settings in the manager's
+config bound it:
+
+```yaml
+metrics:
+  retention_hours: 2            # points older than this are deleted
+  keep:                         # metrics stored; any other reported metric is dropped
+    - "worker:*"                # a trailing * matches the rest of the name
+    - "gpu:*"
+    - vllm:start_timestamp
+    - vllm:prompt_tokens_total
+    - vllm:generation_tokens_total
+```
+
+- The values shown are the defaults, used when the block or a key is absent. They are
+  what the web console and the console's `metrics` command read. The web console keeps
+  its own 90 minutes of raw points and its long-range rollups, so it needs no more
+  than this from the manager.
+- To see another metric in `metrics` or over `GET /metrics/since`, add its name.
+  `keep: ["*"]` stores everything.
+- Size: about 265 bytes per stored point. With the defaults a worker with one GPU
+  holds about 16 metrics × 1,440 slots, roughly 6 MB.
+- A changed list applies from the manager's next start (the store starts empty then
+  anyway).
 
 ## Concurrency — background threads on the worker, async on the manager
 
@@ -488,7 +521,7 @@ Two channels — **heartbeat (10 s, unbuffered, real-time/liveness)** and the
 batched report (30 s), drain-on-success / restore-and-retry on failure · worker
 send-buffer keeping the last 60 s (`WK_METRICS_MAX_KEEPING_AGE`) · flat
 `(node_id, timestamp, metric, value)` rows with `YYYY-MM-DD HH:MM:SS` UTC
-timestamps · manager store = **in-memory sqlite** (`metric_fact`, 24 h), upsert by
+timestamps · manager store = **in-memory sqlite** (`metric_fact`, 2 h of the kept metrics by default), upsert by
 `(node_id, metric, timestamp)` · time-based retention · gaps as gaps · raw
 counters, rates derived on read · `metrics` console inspection. Worker
 sampling/reporting on background threads. No downsampling, no Prometheus. The uPlot
